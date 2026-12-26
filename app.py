@@ -10,7 +10,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 COINBASE_API = "https://api.exchange.coinbase.com"
 QUOTE_CURRENCY = "USD"
 TIMEOUT = 15
@@ -31,6 +31,11 @@ def api_get(path: str, params: dict | None = None):
 def get_products() -> list[dict]:
     data = api_get("/products")
     return [p for p in data if p.get("quote_currency") == QUOTE_CURRENCY and p.get("status") == "online" and p.get("trading_disabled") is not True]
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def get_product_details(product_id: str) -> dict:
+    return api_get(f"/products/{product_id}")
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -188,9 +193,18 @@ def round_down(value: float, decimals: int) -> float:
     return float(Decimal(str(value)).quantize(quantum, rounding=ROUND_DOWN))
 
 
+def floor_to_increment(value: float, increment: str) -> float:
+    """Round a quantity down to an exchange-provided increment."""
+    step = Decimal(str(increment or "0.00000001"))
+    if step <= 0:
+        step = Decimal("0.00000001")
+    val = Decimal(str(value))
+    return float((val / step).to_integral_value(rounding=ROUND_DOWN) * step)
+
+
 def build_grid_plan(product_id: str, capital: float, buy_pct: float, reserve_pct: float,
                     min_order_usd: float, quantity_decimals: int, target_profit_pct: float, fee_pct: float) -> dict:
-    """Build a geometric grid and choose its count automatically."""
+    """Build an automatic geometric grid with linked buy->sell targets."""
     if capital <= 0:
         raise RuntimeError("رأس المال لازم يكون أكبر من صفر.")
     if buy_pct <= 0 or reserve_pct < 0 or buy_pct + reserve_pct > 100:
@@ -202,23 +216,26 @@ def build_grid_plan(product_id: str, capital: float, buy_pct: float, reserve_pct
     if candles is None:
         raise RuntimeError("بيانات الشموع غير كافية أو بها فجوات على فريم الساعة.")
     stats = get_product_stats(product_id)
-    qv = float(stats.get("volume", 0)) * float(stats.get("last", 0))
+    details = get_product_details(product_id)
+    last_price = float(stats.get("last") or 0)
+    if not np.isfinite(last_price) or last_price <= 0:
+        raise RuntimeError("السعر الحالي من Coinbase غير صالح.")
+    qv = float(stats.get("volume", 0)) * last_price
     a = score_market(candles, qv)
     if not a:
         raise RuntimeError("تعذر حساب المؤشرات الفنية.")
     if a["score"] < 40:
         raise RuntimeError(f"تقييم ملاءمة الشبكة منخفض ({a['score']}/100)، راجع عملة أخرى.")
 
-    price, atr = a["price"], a["atr"]
+    # Candle close is used for indicators; live ticker price anchors the grid.
+    price, atr = last_price, a["atr"]
     support, resistance = a["support"], a["resistance"]
     if not np.isfinite(support) or not np.isfinite(resistance) or atr <= 0:
         raise RuntimeError("الدعم أو المقاومة أو ATR غير متاح.")
 
-    # Range anchored to recent support/resistance and bounded by volatility.
     low = max(support - 0.35 * atr, price - 3.0 * atr)
     high = min(resistance + 0.35 * atr, price + 3.0 * atr)
-    low = min(low, price - atr)
-    high = max(high, price + atr)
+    low, high = min(low, price - atr), max(high, price + atr)
     if low <= 0 or high <= low:
         raise RuntimeError("لم يتمكن المحرك من تكوين نطاق سعري صالح.")
     width_pct = (high - low) / price * 100
@@ -228,62 +245,107 @@ def build_grid_plan(product_id: str, capital: float, buy_pct: float, reserve_pct
     if width_pct > 18:
         raise RuntimeError(f"النطاق المحسوب واسع جدًا ({width_pct:.2f}%). تم رفض الخطة بدل إنشاء شبكة عالية المخاطر.")
 
-    # Each completed buy/sell cycle must cover both sides' fees plus a safety margin.
     round_trip_fee_pct = 2.0 * fee_pct
     minimum_spacing_pct = round_trip_fee_pct + 0.20
     desired_spacing_pct = max(0.80, a["atr_pct"] * 0.65, minimum_spacing_pct)
     if desired_spacing_pct > 5.0:
-        raise RuntimeError(f"التذبذب والرسوم يتطلبان مسافة شبكة {desired_spacing_pct:.2f}%، وهي أكبر من الحد المحافظ 5%. لا توجد خطة آمنة حاليًا.")
+        raise RuntimeError(f"التذبذب والرسوم يتطلبان مسافة شبكة {desired_spacing_pct:.2f}%، وهي أكبر من الحد المحافظ 5%.")
 
     ratio = high / low
-    grid_count = int(np.floor(np.log(ratio) / np.log1p(desired_spacing_pct / 100.0)))
-    grid_count = min(30, grid_count)
+    grid_count = min(30, int(np.floor(np.log(ratio) / np.log1p(desired_spacing_pct / 100.0))))
     if grid_count < 3:
-        raise RuntimeError("النطاق الحالي لا يسمح بثلاث شبكات على الأقل مع تغطية الرسوم. جرّب عملة ذات نطاق وتذبذب أنسب أو راجع الرسوم.")
-
-    # Geometric levels keep percentage spacing consistent across different price levels.
+        raise RuntimeError("النطاق الحالي لا يسمح بثلاث شبكات على الأقل مع تغطية الرسوم.")
     levels = [low * (ratio ** (i / grid_count)) for i in range(grid_count + 1)]
     gaps_pct = [(levels[i + 1] / levels[i] - 1) * 100 for i in range(grid_count)]
     step_pct = float(np.mean(gaps_pct))
     step = float(np.mean(np.diff(levels)))
     if step_pct + 1e-9 < minimum_spacing_pct:
-        raise RuntimeError("المسافة الفعلية بين الشبكات لا تغطي الرسوم وهامش الأمان؛ تم إيقاف الخطة.")
+        raise RuntimeError("المسافة الفعلية بين الشبكات لا تغطي الرسوم وهامش الأمان.")
+
+    # Respect Coinbase quantity increment. These are reference rules only;
+    # the user's execution venue may use different increments/minimums.
+    base_increment = str(details.get("base_increment") or (10 ** -quantity_decimals))
+    min_base_size = float(details.get("base_min_size") or 0)
+    exchange_min_quote = float(details.get("min_market_funds") or 0)
+    effective_min_order = max(float(min_order_usd), exchange_min_quote)
 
     buy_budget = capital * buy_pct / 100
     reserve_budget = capital * reserve_pct / 100
-    buy_levels = [level for level in levels[1:] if level < price * 0.999]
-    if not buy_levels:
+    buy_indices = [i for i in range(1, len(levels)) if levels[i] < price * 0.999]
+    if not buy_indices:
         raise RuntimeError("لا توجد مستويات شراء أسفل السعر الحالي داخل النطاق.")
-    per_order = buy_budget / len(buy_levels)
-    if per_order < min_order_usd:
-        raise RuntimeError(f"ميزانية كل أمر ({per_order:.2f} USD) أقل من الحد الأدنى ({min_order_usd:.2f} USD). زوّد رأس المال أو قلل عدد أوامر الشراء الفعلية.")
+    per_order = buy_budget / len(buy_indices)
+    if per_order < effective_min_order:
+        raise RuntimeError(f"ميزانية كل أمر ({per_order:.2f} USD) أقل من الحد الأدنى ({effective_min_order:.2f} USD). زوّد رأس المال أو قلل عدد المستويات.")
 
-    effective_target_pct = max(float(target_profit_pct), minimum_spacing_pct + 0.10)
     orders = []
-    for idx, level in enumerate(buy_levels, 1):
-        qty = round_down(per_order / level, quantity_decimals)
-        notional = qty * level
-        if qty <= 0 or notional < min_order_usd:
-            continue
-        target = level * (1 + effective_target_pct / 100)
+    for idx, level_i in enumerate(buy_indices, 1):
+        level = levels[level_i]
+        # The linked take-profit is exactly the next grid level, not an unrelated target.
+        target = levels[level_i + 1]
         gross = (target / level - 1) * 100
-        estimated_net = gross - round_trip_fee_pct
-        orders.append({"#": idx, "العملية": "شراء يدوي", "سعر الشراء المقترح": level, "الكمية المقترحة": qty,
-                       "قيمة الأمر USD": notional, "هدف البيع بعد الشراء": target,
-                       "صافي هامش الدورة التقديري %": estimated_net, "الحالة": "مقترح - غير منفذ"})
+        net = gross - round_trip_fee_pct
+        qty = floor_to_increment(per_order / level, base_increment)
+        notional = qty * level
+        if qty < min_base_size or notional < effective_min_order:
+            continue
+        orders.append({"#": len(orders) + 1, "النوع": "شراء معلّق", "السعر": level, "الكمية": qty,
+                       "القيمة USD": notional, "هدف البيع المرتبط": target,
+                       "ربح إجمالي %": gross, "صافي بعد رسوم الجهتين %": net,
+                       "شرط التنفيذ": "عند وصول السعر للمستوى", "الحالة": "مقترح - غير منفذ"})
     if not orders:
-        raise RuntimeError("لم يتبق أي مستوى شراء بعد التقريب والحد الأدنى للأمر.")
-    actual = sum(o["قيمة الأمر USD"] for o in orders)
+        raise RuntimeError("لم يتبق أي مستوى شراء بعد تطبيق دقة الكمية والحد الأدنى للأمر.")
+    actual = sum(o["القيمة USD"] for o in orders)
     if actual > buy_budget * 1.001:
         raise RuntimeError("تجاوزت الخطة ميزانية الشراء المحددة.")
-    return {"product_id": product_id, "score": a["score"], "price": price, "low": low, "high": high,
-            "grid_count": grid_count, "active_buy_levels": len(orders), "step": step, "step_pct": step_pct,
+
+    # Sell ladder above spot is shown as conditional inventory orders only.
+    sell_levels = [v for v in levels if v > price * 1.001]
+    sell_orders = [{"#": len(orders) + i, "النوع": "بيع مشروط بامتلاك العملة", "السعر": lv,
+                    "الكمية": "تُحدد حسب الرصيد المتاح", "القيمة USD": "—", "هدف البيع المرتبط": "—",
+                    "ربح إجمالي %": "—", "صافي بعد رسوم الجهتين %": "—",
+                    "شرط التنفيذ": "لا يُرسل إلا مقابل رصيد مملوك", "الحالة": "مستوى مرجعي فقط"}
+                   for i, lv in enumerate(sell_levels, 1)]
+    all_orders = orders + sell_orders
+
+    # Conservative historical cycle simulation: a buy touch must occur first;
+    # its target is counted only on a later candle, avoiding same-candle optimism.
+    sim = candles.tail(240).reset_index(drop=True)
+    cycles, gross_pnl, net_pnl = 0, 0.0, 0.0
+    per_trade_budget = actual / max(1, len(orders))
+    for order in orders:
+        entry, target = float(order["السعر"]), float(order["هدف البيع المرتبط"])
+        holding = False
+        for j in range(len(sim)):
+            lo, hi = float(sim.iloc[j]["low"]), float(sim.iloc[j]["high"])
+            if not holding and lo <= entry:
+                holding = True
+                continue
+            if holding and hi >= target:
+                qty_sim = per_trade_budget / entry
+                g = qty_sim * (target - entry)
+                fees = qty_sim * entry * fee_pct / 100 + qty_sim * target * fee_pct / 100
+                gross_pnl += g
+                net_pnl += g - fees
+                cycles += 1
+                holding = False
+    sim_return_pct = net_pnl / max(actual, 1e-12) * 100
+
+    return {"product_id": product_id, "score": a["score"], "price": price,
+            "candle_close": float(candles.iloc[-1]["close"]), "last_candle_time": int(candles.iloc[-1]["time"]),
+            "low": low, "high": high, "grid_count": grid_count, "active_buy_levels": len(orders),
+            "active_sell_levels": len(sell_orders), "step": step, "step_pct": step_pct,
             "width_pct": width_pct, "atr_pct": a["atr_pct"], "adx": a["adx"], "rsi": a["rsi"],
             "support": support, "resistance": resistance, "buy_budget": buy_budget,
             "reserve_budget": reserve_budget, "actual_buy_budget": actual, "per_order_budget": per_order,
-            "orders": orders, "quantity_decimals": quantity_decimals, "target_profit_pct": effective_target_pct,
+            "orders": all_orders, "buy_orders": orders, "sell_orders": sell_orders,
+            "quantity_increment": base_increment, "min_base_size": min_base_size,
+            "effective_min_order": effective_min_order, "target_profit_pct": step_pct,
             "fee_pct": fee_pct, "round_trip_fee_pct": round_trip_fee_pct,
-            "minimum_spacing_pct": minimum_spacing_pct, "quote_volume_24h": qv}
+            "minimum_spacing_pct": minimum_spacing_pct, "quote_volume_24h": qv,
+            "backtest_cycles": cycles, "backtest_gross_pnl": gross_pnl,
+            "backtest_net_pnl": net_pnl, "backtest_return_pct": sim_return_pct,
+            "backtest_candles": len(sim)}
 
 
 # ----------------------------- USER INTERFACE -----------------------------
@@ -302,7 +364,6 @@ with st.sidebar:
     buy_pct = st.slider("النسبة المخصصة لمستويات الشراء %", 10, 95, 75)
     reserve_pct = st.slider("احتياطي نقدي %", 0, 70, 15)
     min_order_usd = st.number_input("الحد الأدنى لقيمة الأمر (USD)", min_value=1.0, max_value=500.0, value=10.0, step=1.0)
-    quantity_decimals = st.slider("عدد الخانات العشرية للكمية (تقديري)", 0, 10, 6)
     target_profit_pct = st.number_input("هدف الربح الإجمالي لكل دورة % (والمحرك يرفعه عند الحاجة لتغطية الرسوم)", min_value=0.1, max_value=20.0, value=1.0, step=0.1)
     fee_pct = st.number_input("رسوم تقديرية لكل جهة % (عدّلها حسب منصتك)", min_value=0.0, max_value=2.0, value=0.2, step=0.01)
     if buy_pct + reserve_pct > 100:
@@ -325,7 +386,7 @@ with c1:
             st.error(f"فشل الفحص: {exc}")
 with c2:
     if st.button("تحديث بيانات Coinbase", use_container_width=True):
-        get_products.clear(); get_product_stats.clear(); get_klines.clear()
+        get_products.clear(); get_product_details.clear(); get_product_stats.clear(); get_klines.clear()
         st.rerun()
 
 scan_df = st.session_state.scan_results
@@ -347,7 +408,7 @@ if st.button("حلّل العملة وحدد النطاق وعدد الشبكا�
         if buy_pct + reserve_pct > 100:
             raise RuntimeError("نسب التوزيع تتجاوز 100%.")
         plan = build_grid_plan(product_id, float(capital), float(buy_pct), float(reserve_pct),
-                               float(min_order_usd), int(quantity_decimals), float(target_profit_pct), float(fee_pct))
+                               float(min_order_usd), 8, float(target_profit_pct), float(fee_pct))
         st.session_state.preview_plan = plan
     except Exception as exc:
         st.session_state.preview_plan = None
@@ -357,29 +418,37 @@ plan = st.session_state.preview_plan
 if plan:
     st.success(f"خطة تحليلية للزوج {plan['product_id']} — تقييم ملاءمة الشبكة {plan['score']}/100")
     cols = st.columns(4)
-    cols[0].metric("السعر الحالي", f"{plan['price']:.8g} USD")
+    cols[0].metric("السعر المرجعي الحالي", f"{plan['price']:.8g} USD")
     cols[1].metric("حد الشبكة الأدنى", f"{plan['low']:.8g}")
     cols[2].metric("حد الشبكة الأعلى", f"{plan['high']:.8g}")
-    cols[3].metric("عدد الشبكات / المسافة", f"{plan['grid_count']} شبكة · {plan['step_pct']:.2f}%")
+    cols[3].metric("الشبكات / المسافة", f"{plan['grid_count']} · {plan['step_pct']:.2f}%")
     st.write({"حجم النطاق %": round(plan["width_pct"], 2), "ATR %": round(plan["atr_pct"], 2), "ADX": round(plan["adx"], 1),
               "RSI": round(plan["rsi"], 1), "الدعم": plan["support"], "المقاومة": plan["resistance"],
-              "عدد الشبكات الكلي": plan["grid_count"], "عدد مستويات الشراء الفعلية": plan["active_buy_levels"],
+              "عدد الشبكات الكلي": plan["grid_count"], "مستويات الشراء": plan["active_buy_levels"],
+              "مستويات البيع المشروطة برصيد": plan["active_sell_levels"],
+              "إغلاق آخر شمعة (للمؤشرات)": plan["candle_close"],
               "أقل مسافة مطلوبة لتغطية الرسوم": round(plan["minimum_spacing_pct"], 3),
               "الرسوم التقديرية ذهاب وعودة %": round(plan["round_trip_fee_pct"], 3),
               "ميزانية الشراء المستخدمة": round(plan["actual_buy_budget"], 4),
-              "الاحتياطي النقدي": round(plan["reserve_budget"], 4), "السيولة اليومية التقديرية USD": round(plan["quote_volume_24h"], 0)})
+              "الاحتياطي النقدي": round(plan["reserve_budget"], 4), "زيادة الكمية المعتمدة من Coinbase": plan["quantity_increment"],
+              "الحد الأدنى للأمر USD": plan["effective_min_order"],
+              "السيولة اليومية التقديرية USD": round(plan["quote_volume_24h"], 0)})
     st.subheader("جدول الأوامر المقترحة — قابل للتعديل")
     orders_df = pd.DataFrame(plan["orders"])
     edited = st.data_editor(orders_df, use_container_width=True, hide_index=True, num_rows="dynamic", key="manual_orders_editor",
                             column_config={"الحالة": st.column_config.SelectboxColumn(options=["مقترح - غير منفذ", "تم إدخال الأمر", "تم التنفيذ", "ملغي", "تجاهل"], required=True)})
     csv = edited.to_csv(index=False).encode("utf-8-sig")
     st.download_button("تحميل جدول الأوامر CSV", data=csv, file_name=f"{plan['product_id'].replace('-', '_')}_grid_orders.csv", mime="text/csv", use_container_width=True)
-    st.info("كل صف مقترح فقط. بعد تنفيذ شراء يدويًا، استخدم هدف البيع المقابل كمرجع، وراجع الكمية المتاحة والرسوم وقواعد المنصة قبل إرسال أي أمر.")
-    net_est = plan["target_profit_pct"] - plan["round_trip_fee_pct"]
-    st.metric("صافي هامش الدورة التقديري بعد الرسوم المفترضة", f"{net_est:.2f}%")
-    st.caption("عدد الشبكات والمسافة بين كل مستوى والتاني محسوبين تلقائيًا. المستويات موزعة هندسيًا للحفاظ على تقارب النسبة المئوية.")
-    if net_est <= 0:
-        st.error("هدف الربح لا يغطي الرسوم المفترضة. ارفع الهدف أو تحقق من رسوم منصتك.")
+    st.info("أوامر الشراء لها هدف بيع مرتبط بالمستوى التالي. مستويات البيع الأعلى من السعر الحالي مرجعية ومشروطة بامتلاك العملة؛ لا تبيع رصيدًا غير موجود. قواعد Coinbase المعروضة مرجعية فقط وقد تختلف عن منصة التنفيذ اليدوي.")
+    net_values = [float(o["صافي بعد رسوم الجهتين %"]) for o in plan["buy_orders"]]
+    st.metric("صافي هامش الدورة النموذجي بعد الرسوم", f"{np.mean(net_values):.2f}%")
+    st.subheader("اختبار تاريخي مبسط على آخر الشموع المتاحة")
+    bt1, bt2, bt3 = st.columns(3)
+    bt1.metric("دورات شراء ثم بيع مكتملة", plan["backtest_cycles"])
+    bt2.metric("صافي ربح المحاكاة USD", f"{plan['backtest_net_pnl']:.4f}")
+    bt3.metric("العائد على ميزانية الشراء %", f"{plan['backtest_return_pct']:.2f}%")
+    st.caption(f"المحاكاة استخدمت {plan['backtest_candles']} شمعة ساعة، وتطلبت أن يحدث لمس الشراء قبل البيع في شمعة لاحقة. دي محاكاة مبسطة وليست ضمانًا أو اختبار تنفيذ واقعيًا.")
+    st.warning("السعر المرجعي من آخر سعر متاح في Coinbase، بينما المؤشرات محسوبة من إغلاق آخر شمعة ساعة. راجع وقت التحديث وقواعد الزوج في منصة التنفيذ قبل أي أمر.")
 
 st.divider()
 st.caption(f"Adaptive Grid PRO v{APP_VERSION} | Coinbase public market data | Manual execution only | No exchange trading credentials")
