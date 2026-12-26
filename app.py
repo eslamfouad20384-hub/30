@@ -10,7 +10,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 COINBASE_API = "https://api.exchange.coinbase.com"
 QUOTE_CURRENCY = "USD"
 TIMEOUT = 15
@@ -188,8 +188,16 @@ def round_down(value: float, decimals: int) -> float:
     return float(Decimal(str(value)).quantize(quantum, rounding=ROUND_DOWN))
 
 
-def build_grid_plan(product_id: str, capital: float, grid_count: int, buy_pct: float, reserve_pct: float,
+def build_grid_plan(product_id: str, capital: float, buy_pct: float, reserve_pct: float,
                     min_order_usd: float, quantity_decimals: int, target_profit_pct: float, fee_pct: float) -> dict:
+    """Build a geometric grid and choose its count automatically."""
+    if capital <= 0:
+        raise RuntimeError("رأس المال لازم يكون أكبر من صفر.")
+    if buy_pct <= 0 or reserve_pct < 0 or buy_pct + reserve_pct > 100:
+        raise RuntimeError("راجع نسب الشراء والاحتياطي؛ مجموعهما لا يمكن أن يتجاوز 100%.")
+    if fee_pct < 0 or target_profit_pct <= 0:
+        raise RuntimeError("راجع الرسوم وهدف الربح.")
+
     candles = get_klines(product_id, 3600, 300)
     if candles is None:
         raise RuntimeError("بيانات الشموع غير كافية أو بها فجوات على فريم الساعة.")
@@ -199,42 +207,67 @@ def build_grid_plan(product_id: str, capital: float, grid_count: int, buy_pct: f
     if not a:
         raise RuntimeError("تعذر حساب المؤشرات الفنية.")
     if a["score"] < 40:
-        raise RuntimeError(f"تقييم ملاءمة الشبكة منخفض ({a['score']}/100)، راجع عملة أخرى أو غيّر الإعدادات.")
-    price, atr, support, resistance = a["price"], a["atr"], a["support"], a["resistance"]
-    if not np.isfinite(support) or not np.isfinite(resistance):
-        raise RuntimeError("الدعم والمقاومة غير متاحين.")
+        raise RuntimeError(f"تقييم ملاءمة الشبكة منخفض ({a['score']}/100)، راجع عملة أخرى.")
+
+    price, atr = a["price"], a["atr"]
+    support, resistance = a["support"], a["resistance"]
+    if not np.isfinite(support) or not np.isfinite(resistance) or atr <= 0:
+        raise RuntimeError("الدعم أو المقاومة أو ATR غير متاح.")
+
+    # Range anchored to recent support/resistance and bounded by volatility.
     low = max(support - 0.35 * atr, price - 3.0 * atr)
     high = min(resistance + 0.35 * atr, price + 3.0 * atr)
-    low, high = min(low, price - atr), max(high, price + atr)
+    low = min(low, price - atr)
+    high = max(high, price + atr)
     if low <= 0 or high <= low:
-        raise RuntimeError("نطاق الشبكة غير صالح.")
+        raise RuntimeError("لم يتمكن المحرك من تكوين نطاق سعري صالح.")
     width_pct = (high - low) / price * 100
     if width_pct < 1.2:
-        low, high = price - atr, price + atr
+        low, high = max(price - atr, price * 0.995), price + atr
         width_pct = (high - low) / price * 100
     if width_pct > 18:
-        raise RuntimeError(f"النطاق واسع جدًا ({width_pct:.2f}%) وتم رفضه تحفظيًا.")
-    step = (high - low) / grid_count
-    step_pct = step / price * 100
-    if step_pct <= (2 * fee_pct + 0.15):
-        raise RuntimeError("المسافة بين الشبكات لا تغطي الرسوم التقديرية وهامش الأمان. قلل عدد الشبكات أو وسّع النطاق.")
+        raise RuntimeError(f"النطاق المحسوب واسع جدًا ({width_pct:.2f}%). تم رفض الخطة بدل إنشاء شبكة عالية المخاطر.")
+
+    # Each completed buy/sell cycle must cover both sides' fees plus a safety margin.
+    round_trip_fee_pct = 2.0 * fee_pct
+    minimum_spacing_pct = round_trip_fee_pct + 0.20
+    desired_spacing_pct = max(0.80, a["atr_pct"] * 0.65, minimum_spacing_pct)
+    if desired_spacing_pct > 5.0:
+        raise RuntimeError(f"التذبذب والرسوم يتطلبان مسافة شبكة {desired_spacing_pct:.2f}%، وهي أكبر من الحد المحافظ 5%. لا توجد خطة آمنة حاليًا.")
+
+    ratio = high / low
+    grid_count = int(np.floor(np.log(ratio) / np.log1p(desired_spacing_pct / 100.0)))
+    grid_count = min(30, grid_count)
+    if grid_count < 3:
+        raise RuntimeError("النطاق الحالي لا يسمح بثلاث شبكات على الأقل مع تغطية الرسوم. جرّب عملة ذات نطاق وتذبذب أنسب أو راجع الرسوم.")
+
+    # Geometric levels keep percentage spacing consistent across different price levels.
+    levels = [low * (ratio ** (i / grid_count)) for i in range(grid_count + 1)]
+    gaps_pct = [(levels[i + 1] / levels[i] - 1) * 100 for i in range(grid_count)]
+    step_pct = float(np.mean(gaps_pct))
+    step = float(np.mean(np.diff(levels)))
+    if step_pct + 1e-9 < minimum_spacing_pct:
+        raise RuntimeError("المسافة الفعلية بين الشبكات لا تغطي الرسوم وهامش الأمان؛ تم إيقاف الخطة.")
+
     buy_budget = capital * buy_pct / 100
     reserve_budget = capital * reserve_pct / 100
-    buy_levels = [low + step * i for i in range(1, grid_count + 1) if low + step * i < price * 0.999]
+    buy_levels = [level for level in levels[1:] if level < price * 0.999]
     if not buy_levels:
-        raise RuntimeError("لا توجد مستويات شراء أسفل السعر الحالي.")
+        raise RuntimeError("لا توجد مستويات شراء أسفل السعر الحالي داخل النطاق.")
     per_order = buy_budget / len(buy_levels)
     if per_order < min_order_usd:
-        raise RuntimeError(f"قيمة الأمر ({per_order:.2f} USD) أقل من الحد الأدنى المحدد ({min_order_usd:.2f} USD).")
+        raise RuntimeError(f"ميزانية كل أمر ({per_order:.2f} USD) أقل من الحد الأدنى ({min_order_usd:.2f} USD). زوّد رأس المال أو قلل عدد أوامر الشراء الفعلية.")
+
+    effective_target_pct = max(float(target_profit_pct), minimum_spacing_pct + 0.10)
     orders = []
     for idx, level in enumerate(buy_levels, 1):
         qty = round_down(per_order / level, quantity_decimals)
         notional = qty * level
         if qty <= 0 or notional < min_order_usd:
             continue
-        target = level * (1 + target_profit_pct / 100)
+        target = level * (1 + effective_target_pct / 100)
         gross = (target / level - 1) * 100
-        estimated_net = gross - 2 * fee_pct
+        estimated_net = gross - round_trip_fee_pct
         orders.append({"#": idx, "العملية": "شراء يدوي", "سعر الشراء المقترح": level, "الكمية المقترحة": qty,
                        "قيمة الأمر USD": notional, "هدف البيع بعد الشراء": target,
                        "صافي هامش الدورة التقديري %": estimated_net, "الحالة": "مقترح - غير منفذ"})
@@ -248,8 +281,9 @@ def build_grid_plan(product_id: str, capital: float, grid_count: int, buy_pct: f
             "width_pct": width_pct, "atr_pct": a["atr_pct"], "adx": a["adx"], "rsi": a["rsi"],
             "support": support, "resistance": resistance, "buy_budget": buy_budget,
             "reserve_budget": reserve_budget, "actual_buy_budget": actual, "per_order_budget": per_order,
-            "orders": orders, "quantity_decimals": quantity_decimals, "target_profit_pct": target_profit_pct,
-            "fee_pct": fee_pct, "quote_volume_24h": qv}
+            "orders": orders, "quantity_decimals": quantity_decimals, "target_profit_pct": effective_target_pct,
+            "fee_pct": fee_pct, "round_trip_fee_pct": round_trip_fee_pct,
+            "minimum_spacing_pct": minimum_spacing_pct, "quote_volume_24h": qv}
 
 
 # ----------------------------- USER INTERFACE -----------------------------
@@ -267,10 +301,9 @@ with st.sidebar:
     capital = st.number_input("رأس المال الكلي (USD)", min_value=20.0, max_value=1_000_000.0, value=500.0, step=25.0)
     buy_pct = st.slider("النسبة المخصصة لمستويات الشراء %", 10, 95, 75)
     reserve_pct = st.slider("احتياطي نقدي %", 0, 70, 15)
-    grid_count = st.slider("عدد مستويات الشبكة", 3, 30, 8)
     min_order_usd = st.number_input("الحد الأدنى لقيمة الأمر (USD)", min_value=1.0, max_value=500.0, value=10.0, step=1.0)
     quantity_decimals = st.slider("عدد الخانات العشرية للكمية (تقديري)", 0, 10, 6)
-    target_profit_pct = st.number_input("هدف الربح الإجمالي لكل دورة %", min_value=0.1, max_value=20.0, value=1.0, step=0.1)
+    target_profit_pct = st.number_input("هدف الربح الإجمالي لكل دورة % (والمحرك يرفعه عند الحاجة لتغطية الرسوم)", min_value=0.1, max_value=20.0, value=1.0, step=0.1)
     fee_pct = st.number_input("رسوم تقديرية لكل جهة % (عدّلها حسب منصتك)", min_value=0.0, max_value=2.0, value=0.2, step=0.01)
     if buy_pct + reserve_pct > 100:
         st.error("مجموع الشراء والاحتياطي لا يمكن أن يتجاوز 100%.")
@@ -309,11 +342,11 @@ st.session_state.selected_product = product_id
 if product_id and "-" not in product_id:
     st.warning("اكتب الزوج بصيغة Coinbase مثل BTC-USD.")
 
-if st.button("حساب نطاق الشبكة وتجهيز الأوامر المقترحة", type="primary", use_container_width=True):
+if st.button("حلّل العملة وحدد النطاق وعدد الشبكات تلقائيًا", type="primary", use_container_width=True):
     try:
         if buy_pct + reserve_pct > 100:
             raise RuntimeError("نسب التوزيع تتجاوز 100%.")
-        plan = build_grid_plan(product_id, float(capital), int(grid_count), float(buy_pct), float(reserve_pct),
+        plan = build_grid_plan(product_id, float(capital), float(buy_pct), float(reserve_pct),
                                float(min_order_usd), int(quantity_decimals), float(target_profit_pct), float(fee_pct))
         st.session_state.preview_plan = plan
     except Exception as exc:
@@ -327,10 +360,13 @@ if plan:
     cols[0].metric("السعر الحالي", f"{plan['price']:.8g} USD")
     cols[1].metric("حد الشبكة الأدنى", f"{plan['low']:.8g}")
     cols[2].metric("حد الشبكة الأعلى", f"{plan['high']:.8g}")
-    cols[3].metric("المسافة بين الشبكات", f"{plan['step_pct']:.2f}%")
+    cols[3].metric("عدد الشبكات / المسافة", f"{plan['grid_count']} شبكة · {plan['step_pct']:.2f}%")
     st.write({"حجم النطاق %": round(plan["width_pct"], 2), "ATR %": round(plan["atr_pct"], 2), "ADX": round(plan["adx"], 1),
               "RSI": round(plan["rsi"], 1), "الدعم": plan["support"], "المقاومة": plan["resistance"],
-              "عدد مستويات الشراء": plan["active_buy_levels"], "ميزانية الشراء المستخدمة": round(plan["actual_buy_budget"], 4),
+              "عدد الشبكات الكلي": plan["grid_count"], "عدد مستويات الشراء الفعلية": plan["active_buy_levels"],
+              "أقل مسافة مطلوبة لتغطية الرسوم": round(plan["minimum_spacing_pct"], 3),
+              "الرسوم التقديرية ذهاب وعودة %": round(plan["round_trip_fee_pct"], 3),
+              "ميزانية الشراء المستخدمة": round(plan["actual_buy_budget"], 4),
               "الاحتياطي النقدي": round(plan["reserve_budget"], 4), "السيولة اليومية التقديرية USD": round(plan["quote_volume_24h"], 0)})
     st.subheader("جدول الأوامر المقترحة — قابل للتعديل")
     orders_df = pd.DataFrame(plan["orders"])
@@ -339,8 +375,9 @@ if plan:
     csv = edited.to_csv(index=False).encode("utf-8-sig")
     st.download_button("تحميل جدول الأوامر CSV", data=csv, file_name=f"{plan['product_id'].replace('-', '_')}_grid_orders.csv", mime="text/csv", use_container_width=True)
     st.info("كل صف مقترح فقط. بعد تنفيذ شراء يدويًا، استخدم هدف البيع المقابل كمرجع، وراجع الكمية المتاحة والرسوم وقواعد المنصة قبل إرسال أي أمر.")
-    net_est = plan["target_profit_pct"] - 2 * plan["fee_pct"]
+    net_est = plan["target_profit_pct"] - plan["round_trip_fee_pct"]
     st.metric("صافي هامش الدورة التقديري بعد الرسوم المفترضة", f"{net_est:.2f}%")
+    st.caption("عدد الشبكات والمسافة بين كل مستوى والتاني محسوبين تلقائيًا. المستويات موزعة هندسيًا للحفاظ على تقارب النسبة المئوية.")
     if net_est <= 0:
         st.error("هدف الربح لا يغطي الرسوم المفترضة. ارفع الهدف أو تحقق من رسوم منصتك.")
 
